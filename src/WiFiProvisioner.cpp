@@ -1148,9 +1148,9 @@ void WiFiProvisioner::handleStatusRequest() {
     break;
   case ProvisionState::TIMEOUT:
     doc["state"] = "timeout";
-    doc["reason"] = "connection_timeout";
+    doc["reason"] = _failureReason;
     if (_detailedStatus) {
-      doc["message"] = "Connection timed out. Try again.";
+      doc["message"] = _failureMessage;
     }
     break;
   }
