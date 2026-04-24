@@ -2,6 +2,7 @@
 #define WIFIPROVISIONER_H
 
 #include <IPAddress.h>
+#include <WString.h>
 #include <functional>
 
 class WebServer;
@@ -9,6 +10,14 @@ class DNSServer;
 
 class WiFiProvisioner {
 public:
+  enum class ProvisionState {
+    IDLE,
+    CONNECTING,
+    CONNECTED,
+    FAILED,
+    TIMEOUT
+  };
+
   struct Config {
     const char *AP_NAME;                 // Access Point Name
     const char *HTML_TITLE;              // Page Title
@@ -65,6 +74,13 @@ public:
   WiFiProvisioner &onFactoryReset(FactoryResetCallback callback);
   WiFiProvisioner &onSuccess(SuccessCallback callback);
 
+  WiFiProvisioner &enableApStaProvisioningMode(bool enabled);
+  WiFiProvisioner &setKeepApDuringConnect(bool enabled);
+  WiFiProvisioner &setApShutdownDelayAfterSuccess(uint32_t ms);
+  WiFiProvisioner &setConnectionAttemptTimeout(uint32_t ms);
+  WiFiProvisioner &setDetailedConnectionStatus(bool enabled);
+  WiFiProvisioner &setScanNetworksOnPortalStart(bool enabled);
+
 private:
   void loop();
   bool connect(const char *ssid, const char *password);
@@ -73,9 +89,13 @@ private:
   void handleResetRequest();
   void handleUpdateRequest();
   void handleConfigureRequest();
+  void handleStatusRequest();
   void sendBadRequestResponse();
   void handleSuccesfulConnection();
   void handleUnsuccessfulConnection(const char *reason);
+  void processConnectionState();
+  void classifyDisconnectReason(uint8_t reason);
+  void startNonBlockingConnect(const char *ssid, const char *password);
 
   ProvisionCallback provisionCallback;
   InputCheckCallback inputCheckCallback;
@@ -92,6 +112,28 @@ private:
   unsigned int _wifiDelay;
   unsigned int _wifiConnectionTimeout;
   bool _serverLoopFlag;
+
+  // AP+STA provisioning mode settings
+  bool _apStaMode;
+  bool _keepApDuringConnect;
+  uint32_t _apShutdownDelay;
+  bool _detailedStatus;
+  bool _scanOnPortalStart;
+
+  // Connection state machine
+  ProvisionState _provisionState;
+  String _connectingSsid;
+  String _connectingPassword;
+  String _connectingInput;
+  String _failureReason;
+  String _failureMessage;
+  unsigned long _connectStartTime;
+  unsigned long _connectedTime;
+
+  // WiFi event tracking
+  int _wifiEventId; // wifi_event_id_t
+  bool _disconnectCaptured;
+  uint8_t _disconnectReason;
 };
 
 #endif // WIFIPROVISIONER_H

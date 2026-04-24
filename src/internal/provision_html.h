@@ -585,8 +585,16 @@ static constexpr const char index_html12[] PROGMEM =
       const reset_show = )rawliteral";
 // RESET_SHOW
 static constexpr const char index_html13[] PROGMEM =
+    R"rawliteral(`;
+      const scan_on_start = )rawliteral";
+// SCAN_ON_START
+
+static constexpr const char index_html14[] PROGMEM =
     R"rawliteral(;
-    
+
+      let apStaMode = false;
+      let isPolling = false;
+
       window.addEventListener("DOMContentLoaded", (event) => {
         document.getElementById("logo-container").innerHTML = title_logo;
         document.getElementById("app-title").textContent = title_text;
@@ -608,7 +616,9 @@ static constexpr const char index_html13[] PROGMEM =
       });
 
       window.addEventListener("load", (event) => {
-        loadSSID();
+        if (scan_on_start) {
+          loadSSID();
+        }
       });
 
       function updateValue(e) {
@@ -701,6 +711,7 @@ static constexpr const char index_html13[] PROGMEM =
         resetErrors();
         connectingState(true);
         disableForm(true);
+        isPolling = false;
 
         let payload = {};
 
@@ -730,7 +741,10 @@ static constexpr const char index_html13[] PROGMEM =
             return response.json();
           })
           .then((jsonResponse) => {
-            if (jsonResponse.success) {
+            if (apStaMode && jsonResponse.state === "connecting") {
+              isPolling = true;
+              pollConnectionStatus(jsonResponse.ssid);
+            } else if (jsonResponse.success) {
               successPage(payload.ssid);
             } else {
               if (jsonResponse.reason === "code") {
@@ -752,9 +766,51 @@ static constexpr const char index_html13[] PROGMEM =
           })
           .catch(() => showError("submit", "Error on connection request", true))
           .finally(() => {
-            connectingState(false);
-            disableForm(false);
+            if (!isPolling) {
+              connectingState(false);
+              disableForm(false);
+            }
           });
+      }
+
+      function pollConnectionStatus(ssid) {
+        const interval = setInterval(() => {
+          fetch("/status")
+            .then((r) => {
+              if (!r.ok) throw new Error("status error");
+              return r.json();
+            })
+            .then((data) => {
+              if (data.state === "connected") {
+                clearInterval(interval);
+                isPolling = false;
+                connectingState(false);
+                disableForm(false);
+                successPageWithIp(ssid, data.ip);
+              } else if (data.state === "failed" || data.state === "timeout") {
+                clearInterval(interval);
+                isPolling = false;
+                connectingState(false);
+                disableForm(false);
+                if (data.reason === "auth_failed") {
+                  showError(
+                    "password",
+                    data.message || "Invalid password",
+                    true
+                  );
+                } else if (data.reason === "code") {
+                  showError("code", `Invalid ${input_name_text}`, true);
+                } else {
+                  showError(
+                    "submit",
+                    data.message || `Couldn't connect to ${ssid}`,
+                    true
+                  );
+                }
+              }
+            })
+            .catch(() => {});
+        }, 1500);
       }
 
       function successPage(ssid_text) {
@@ -770,6 +826,27 @@ static constexpr const char index_html13[] PROGMEM =
          <p style="color:#7ac142;word-break: break-word;margin-top: 0rem;">${ssid_text}</p>
          <p style="opacity: 0.5;">${connection_successful_text}</p>
          <p style="opacity: 0.5;">You can close the window</p>
+       </div>
+       `;
+      }
+
+      function successPageWithIp(ssid_text, ip) {
+        const card = document.getElementById("main-card");
+        card.innerHTML = "";
+        const ipInfo = ip
+          ? `<p style="opacity:0.7;font-size:0.9rem;">IP address: ${ip}</p>`
+          : "";
+        card.innerHTML = `
+       <div class="wrapper">
+          <svg class="checkmark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52"> <circle class="checkmark__circle" cx="26" cy="26" r="25" fill="none"/> <path class="checkmark__check" fill="none" d="M14.1 27.2l7.1 7.2 16.7-16.8"/></svg>
+       </div>
+       <div class="container" style="padding: 1rem;">
+         <h2 style="color:#7ac142;word-break: break-word;">Connected!</h2>
+         <p style="color:#7ac142;word-break: break-word;font-size:1.2rem;margin-bottom: 0.5rem;">Connected to</p>
+         <p style="color:#7ac142;word-break: break-word;margin-top: 0rem;">${ssid_text}</p>
+         ${ipInfo}
+         <p style="opacity: 0.5;">${connection_successful_text}</p>
+         <p style="opacity: 0.5;">The setup page will close shortly.</p>
        </div>
        `;
       }
@@ -814,6 +891,7 @@ static constexpr const char index_html13[] PROGMEM =
             return response.json();
           })
           .then((jsonResponse) => {
+            apStaMode = jsonResponse.ap_sta_mode || false;
             document.getElementById("table-body").innerHTML = "";
             jsonResponse.network.forEach(({ ssid, authmode, rssi }) =>
               addTableRow(ssid, authmode, rssi)
@@ -904,20 +982,6 @@ static constexpr const char index_html13[] PROGMEM =
         let linkstate;
         state ? (linkstate = "none") : (linkstate = "");
         document.getElementById("factorylink").style.pointerEvents = linkstate;
-      }
-
-      function connectingState(state) {
-        const ring = document.getElementById("connecting-ring");
-        const submitBtn = document.getElementById("submit-btn");
-
-        if (!ring || !submitBtn) {
-          return;
-        }
-
-        const buttonTxt = state ? "Connecting" : "Connect";
-        const ringVisi = state ? "" : "none";
-        submitBtn.innerHTML = `${buttonTxt}<span id="connecting-ring" style="display:${ringVisi};" ></span>`;
-        submitBtn.disabled = state;
       }
 
       function factoryReset() {

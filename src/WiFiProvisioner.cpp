@@ -272,7 +272,11 @@ WiFiProvisioner::WiFiProvisioner(const Config &config)
     : _config(config), _server(nullptr), _dnsServer(nullptr),
       _apIP(192, 168, 4, 1), _netMsk(255, 255, 255, 0), _dnsPort(53),
       _serverPort(80), _wifiDelay(100), _wifiConnectionTimeout(10000),
-      _serverLoopFlag(false) {}
+      _serverLoopFlag(false), _apStaMode(false), _keepApDuringConnect(true),
+      _apShutdownDelay(15000), _detailedStatus(true), _scanOnPortalStart(true),
+      _provisionState(ProvisionState::IDLE), _connectStartTime(0),
+      _connectedTime(0), _wifiEventId(-1), _disconnectCaptured(false),
+      _disconnectReason(0) {}
 
 WiFiProvisioner::~WiFiProvisioner() { releaseResources(); }
 
@@ -372,6 +376,16 @@ bool WiFiProvisioner::startProvisioning() {
   _server = new WebServer(_serverPort);
   _dnsServer = new DNSServer();
 
+  _provisionState = ProvisionState::IDLE;
+  _connectingSsid = "";
+  _connectingPassword = "";
+  _connectingInput = "";
+  _failureReason = "";
+  _failureMessage = "";
+  _disconnectCaptured = false;
+  _disconnectReason = 0;
+  _wifiEventId = -1;
+
   if (!WiFi.mode(WIFI_AP_STA)) {
     WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_ERROR,
                                "Failed to switch to AP+STA mode");
@@ -402,6 +416,7 @@ bool WiFiProvisioner::startProvisioning() {
   _server->on("/configure", HTTP_POST,
               [this]() { this->handleConfigureRequest(); });
   _server->on("/update", [this]() { this->handleUpdateRequest(); });
+  _server->on("/status", [this]() { this->handleStatusRequest(); });
   _server->on("/generate_204", [this]() { this->handleRootRequest(); });
   _server->on("/fwlink", [this]() { this->handleRootRequest(); });
   _server->on("/factoryreset", HTTP_POST,
@@ -438,6 +453,11 @@ void WiFiProvisioner::loop() {
     // HTTP
     if (_server) {
       _server->handleClient();
+    }
+
+    // AP+STA state machine
+    if (_apStaMode) {
+      processConnectionState();
     }
   }
   releaseResources();
@@ -565,6 +585,112 @@ WiFiProvisioner &WiFiProvisioner::onSuccess(SuccessCallback callback) {
 }
 
 /**
+ * @brief Enables or disables AP+STA provisioning mode.
+ *
+ * When enabled, the device runs in AP+STA mode during provisioning. The setup
+ * AP remains active while STA connection attempts run in the background. The
+ * portal stays reachable, and connection progress can be polled via GET
+ * /status. Wrong-password and other failures are reported with user-friendly
+ * messages and the user can retry without rebooting.
+ *
+ * Disabled by default to preserve existing behavior.
+ *
+ * @param enabled true to enable AP+STA mode, false for legacy blocking mode.
+ * @return Reference to this instance for method chaining.
+ */
+WiFiProvisioner &WiFiProvisioner::enableApStaProvisioningMode(bool enabled) {
+  _apStaMode = enabled;
+  return *this;
+}
+
+/**
+ * @brief Controls whether the SoftAP is kept active after a successful STA
+ * connection.
+ *
+ * When true (default), the SoftAP remains up for the duration configured by
+ * setApShutdownDelayAfterSuccess(), allowing the success page to be viewed
+ * before the setup network disappears. When false, the SoftAP is stopped
+ * immediately after a successful connection.
+ *
+ * Only relevant when AP+STA provisioning mode is enabled.
+ *
+ * @param enabled true to keep AP active until the shutdown delay expires.
+ * @return Reference to this instance for method chaining.
+ */
+WiFiProvisioner &WiFiProvisioner::setKeepApDuringConnect(bool enabled) {
+  _keepApDuringConnect = enabled;
+  return *this;
+}
+
+/**
+ * @brief Sets the delay (in milliseconds) before the SoftAP is stopped after a
+ * successful STA connection.
+ *
+ * Gives the user time to see the success page before the setup network
+ * disappears. After this delay the SoftAP is stopped and the device switches
+ * to STA-only mode. Default is 15000 ms (15 seconds).
+ *
+ * Only relevant when AP+STA provisioning mode is enabled and
+ * setKeepApDuringConnect(true).
+ *
+ * @param ms Delay in milliseconds.
+ * @return Reference to this instance for method chaining.
+ */
+WiFiProvisioner &WiFiProvisioner::setApShutdownDelayAfterSuccess(uint32_t ms) {
+  _apShutdownDelay = ms;
+  return *this;
+}
+
+/**
+ * @brief Sets the timeout (in milliseconds) for a single STA connection
+ * attempt.
+ *
+ * If the device has not connected within this time the connection attempt is
+ * classified as a timeout failure and a user-friendly message is returned via
+ * GET /status. Default is 10000 ms (10 seconds).
+ *
+ * @param ms Timeout in milliseconds.
+ * @return Reference to this instance for method chaining.
+ */
+WiFiProvisioner &WiFiProvisioner::setConnectionAttemptTimeout(uint32_t ms) {
+  _wifiConnectionTimeout = ms;
+  return *this;
+}
+
+/**
+ * @brief Controls whether detailed, user-friendly connection status messages
+ * are returned by GET /status.
+ *
+ * When true (default), failure responses include a human-readable "message"
+ * field. When false, only the "state" and "reason" fields are returned.
+ *
+ * Only relevant when AP+STA provisioning mode is enabled.
+ *
+ * @param enabled true to include message strings in status responses.
+ * @return Reference to this instance for method chaining.
+ */
+WiFiProvisioner &WiFiProvisioner::setDetailedConnectionStatus(bool enabled) {
+  _detailedStatus = enabled;
+  return *this;
+}
+
+/**
+ * @brief Controls whether a WiFi scan is performed automatically when the
+ * provisioning portal page is first loaded.
+ *
+ * When true (default), the network list is populated as soon as the user opens
+ * the portal. When false, the list is empty until the user clicks the refresh
+ * button, saving one scan during portal startup.
+ *
+ * @param enabled true to scan on portal start.
+ * @return Reference to this instance for method chaining.
+ */
+WiFiProvisioner &WiFiProvisioner::setScanNetworksOnPortalStart(bool enabled) {
+  _scanOnPortalStart = enabled;
+  return *this;
+}
+
+/**
  * @brief Handles the HTTP `/` request.
  *
  * This function responds to the root URL (`/`) by sending an HTML page
@@ -582,6 +708,8 @@ void WiFiProvisioner::handleRootRequest() {
   char inputLengthStr[12];
   snprintf(inputLengthStr, sizeof(inputLengthStr), "%d", _config.INPUT_LENGTH);
 
+  const char *scanOnStart = _scanOnPortalStart ? "true" : "false";
+
   size_t contentLength =
       strlen_P(index_html1) + strlen(_config.HTML_TITLE) +
       strlen_P(index_html2) + strlen(_config.THEME_COLOR) +
@@ -594,7 +722,8 @@ void WiFiProvisioner::handleRootRequest() {
       strlen(_config.CONNECTION_SUCCESSFUL) + strlen_P(index_html10) +
       strlen(_config.FOOTER_TEXT) + strlen_P(index_html11) +
       strlen(_config.RESET_CONFIRMATION_TEXT) + strlen_P(index_html12) +
-      strlen(showResetField) + strlen_P(index_html13);
+      strlen(showResetField) + strlen_P(index_html13) +
+      strlen(scanOnStart) + strlen_P(index_html14);
 
   WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_INFO,
                              "Calculated Content Length: %zu", contentLength);
@@ -627,6 +756,8 @@ void WiFiProvisioner::handleRootRequest() {
   client.write_P(index_html12, strlen_P(index_html12));
   client.print(showResetField);
   client.write_P(index_html13, strlen_P(index_html13));
+  client.print(scanOnStart);
+  client.write_P(index_html14, strlen_P(index_html14));
   client.flush();
   client.stop();
 }
@@ -661,6 +792,8 @@ void WiFiProvisioner::handleUpdateRequest() {
   JsonDocument doc;
 
   doc["show_code"] = _config.SHOW_INPUT_FIELD;
+  doc["ap_sta_mode"] = _apStaMode;
+  doc["scan_on_start"] = _scanOnPortalStart;
   networkScan(doc);
 
   WiFiClient client = _server->client();
@@ -674,31 +807,12 @@ void WiFiProvisioner::handleUpdateRequest() {
 /**
  * @brief Handles the `/configure` HTTP request.
  *
- * This function expects a JSON payload containing Wi-Fi credentials and an
- * optional input field. It attempts to connect to the specified network and
- * validates the optional input field if provided.
+ * In legacy mode (default): blocks while connecting and returns
+ * {success:true/false} as before.
  *
- * 1. Parses the incoming JSON payload for:
- *    - `ssid` (required): The Wi-Fi network name.
- *    - `password` (optional): The Wi-Fi password.
- *    - `code` (optional): Additional input for custom validation.
- *
- * 2. Attempts to connect to the network.
- *
- * 3. If the `inputCheckCallback` is set, invokes it and returns an
- * unsuccessful response if the validation fails.
- *
- * 4. If the connection and input check is successful, invokes the
- * `onSuccessCallback` with the `ssid`, `password` and `input`.
- *
- * Example JSON Payload:
- * ```
- * {
- *   "ssid": "MyNetwork",
- *   "password": "securepassword",
- *   "code": "1234"
- * }
- * ```
+ * In AP+STA mode: starts a non-blocking connection attempt and returns
+ * {state:"connecting"} immediately. The client should poll GET /status for
+ * progress.
  */
 void WiFiProvisioner::handleConfigureRequest() {
   if (!_server->hasArg("plain")) {
@@ -733,6 +847,27 @@ void WiFiProvisioner::handleConfigureRequest() {
     return;
   }
 
+  if (_apStaMode) {
+    // Non-blocking AP+STA mode: start connection and return immediately
+    _connectingSsid = ssid_connect;
+    _connectingPassword = pass_connect ? pass_connect : "";
+    _connectingInput = input_connect ? input_connect : "";
+
+    startNonBlockingConnect(ssid_connect, pass_connect);
+
+    JsonDocument response;
+    response["state"] = "connecting";
+    response["ssid"] = _connectingSsid;
+
+    WiFiClient client = _server->client();
+    sendHeader(client, 200, "application/json", measureJson(response));
+    serializeJson(response, client);
+    client.flush();
+    client.stop();
+    return;
+  }
+
+  // Legacy blocking mode
   WiFi.disconnect(false, true);
   delay(_wifiDelay);
 
@@ -763,6 +898,268 @@ void WiFiProvisioner::handleConfigureRequest() {
 
   // Signal to break from loop
   _serverLoopFlag = true;
+}
+
+/**
+ * @brief Starts a non-blocking WiFi connection attempt for AP+STA mode.
+ *
+ * Registers a WiFi disconnect event handler to capture the low-level
+ * disconnect reason, then calls WiFi.begin() without blocking. The actual
+ * connection outcome is monitored by processConnectionState() in the main loop.
+ *
+ * @param ssid The SSID to connect to.
+ * @param password The password (may be nullptr or empty for open networks).
+ */
+void WiFiProvisioner::startNonBlockingConnect(const char *ssid,
+                                              const char *password) {
+  _provisionState = ProvisionState::CONNECTING;
+  _connectStartTime = millis();
+  _disconnectCaptured = false;
+  _disconnectReason = 0;
+
+  WiFi.disconnect(false, true);
+  delay(_wifiDelay);
+
+  // Remove any previously registered disconnect event handler
+  if (_wifiEventId >= 0) {
+    WiFi.removeEvent(_wifiEventId);
+    _wifiEventId = -1;
+  }
+
+  // Register event handler to capture low-level disconnect reason
+  _wifiEventId = WiFi.onEvent(
+      [this](WiFiEvent_t event, WiFiEventInfo_t info) {
+        if (_provisionState == ProvisionState::CONNECTING) {
+          _disconnectReason = info.wifi_sta_disconnected.reason;
+          _disconnectCaptured = true;
+        }
+      },
+      ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
+  WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_INFO,
+                             "Starting non-blocking connect to SSID: %s", ssid);
+
+  if (password && strlen(password) > 0) {
+    WiFi.begin(ssid, password);
+  } else {
+    WiFi.begin(ssid);
+  }
+}
+
+/**
+ * @brief Drives the AP+STA connection state machine from the main loop.
+ *
+ * Called on every iteration of the provisioning loop when AP+STA mode is
+ * enabled. Checks WiFi status and captured events to advance the state machine
+ * from CONNECTING to CONNECTED, FAILED, or TIMEOUT.
+ *
+ * On CONNECTED: invokes onSuccessCallback and starts the AP shutdown timer.
+ * On FAILED/TIMEOUT: stores user-friendly reason and message for /status.
+ * After the AP shutdown delay expires: gracefully stops the SoftAP, switches
+ * to STA-only mode, and signals the main loop to exit.
+ */
+void WiFiProvisioner::processConnectionState() {
+  if (_provisionState == ProvisionState::CONNECTING) {
+    unsigned long now = millis();
+
+    // Check for captured disconnect event first (most reliable source)
+    if (_disconnectCaptured) {
+      _disconnectCaptured = false;
+      classifyDisconnectReason(_disconnectReason);
+      _provisionState = ProvisionState::FAILED;
+      if (_wifiEventId >= 0) {
+        WiFi.removeEvent(_wifiEventId);
+        _wifiEventId = -1;
+      }
+      WiFi.disconnect(false, true);
+      WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_WARN,
+                                 "Connection failed (reason %d): %s",
+                                 _disconnectReason, _failureReason.c_str());
+      return;
+    }
+
+    wl_status_t status = WiFi.status();
+
+    if (status == WL_CONNECTED) {
+      IPAddress ip = WiFi.localIP();
+      if (ip != IPAddress(0, 0, 0, 0)) {
+        // Connected with a valid IP address
+        if (_wifiEventId >= 0) {
+          WiFi.removeEvent(_wifiEventId);
+          _wifiEventId = -1;
+        }
+
+        // Validate optional input code before declaring success
+        if (!_connectingInput.isEmpty() && inputCheckCallback &&
+            !inputCheckCallback(_connectingInput.c_str())) {
+          WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_INFO,
+                                     "Input check failed after connection.");
+          _failureReason = "code";
+          _failureMessage = "Invalid input code.";
+          _provisionState = ProvisionState::FAILED;
+          WiFi.disconnect(false, true);
+          return;
+        }
+
+        _provisionState = ProvisionState::CONNECTED;
+        _connectedTime = now;
+
+        WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_INFO,
+                                   "Connected to %s, IP: %s",
+                                   _connectingSsid.c_str(),
+                                   WiFi.localIP().toString().c_str());
+
+        if (onSuccessCallback) {
+          onSuccessCallback(
+              _connectingSsid.c_str(),
+              _connectingPassword.isEmpty() ? nullptr
+                                            : _connectingPassword.c_str(),
+              _connectingInput.isEmpty() ? nullptr : _connectingInput.c_str());
+        }
+      }
+      // else: connected but DHCP not done yet, keep waiting
+      return;
+    }
+
+    if (status == WL_NO_SSID_AVAIL) {
+      if (_wifiEventId >= 0) {
+        WiFi.removeEvent(_wifiEventId);
+        _wifiEventId = -1;
+      }
+      _failureReason = "ssid_not_found";
+      _failureMessage = "The network could not be found. Try rescanning.";
+      _provisionState = ProvisionState::FAILED;
+      WiFi.disconnect(false, true);
+      WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_WARN,
+                                 "SSID not found: %s",
+                                 _connectingSsid.c_str());
+      return;
+    }
+
+    // Check timeout
+    if (now - _connectStartTime >= _wifiConnectionTimeout) {
+      if (_wifiEventId >= 0) {
+        WiFi.removeEvent(_wifiEventId);
+        _wifiEventId = -1;
+      }
+      _failureReason = "connection_timeout";
+      _failureMessage = "Connection timed out. Try again.";
+      _provisionState = ProvisionState::TIMEOUT;
+      WiFi.disconnect(false, true);
+      WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_WARN,
+                                 "Connection timeout for SSID: %s",
+                                 _connectingSsid.c_str());
+    }
+    return;
+  }
+
+  if (_provisionState == ProvisionState::CONNECTED) {
+    uint32_t shutdownDelay = _keepApDuringConnect ? _apShutdownDelay : 0;
+    if (millis() - _connectedTime >= shutdownDelay) {
+      WIFI_PROVISIONER_DEBUG_LOG(WIFI_PROVISIONER_LOG_INFO,
+                                 "Shutting down SoftAP, switching to STA mode");
+      WiFi.softAPdisconnect(true);
+      delay(_wifiDelay);
+      WiFi.mode(WIFI_STA);
+      delay(_wifiDelay);
+      _serverLoopFlag = true;
+    }
+  }
+}
+
+/**
+ * @brief Maps a low-level WiFi disconnect reason code to a user-facing
+ * category and message.
+ *
+ * Reason codes are defined in esp_wifi_types.h. The most common values for
+ * provisioning failures are mapped to actionable categories; everything else
+ * falls back to "unknown".
+ *
+ * @param reason The raw disconnect reason code from the WiFi event.
+ */
+void WiFiProvisioner::classifyDisconnectReason(uint8_t reason) {
+  switch (reason) {
+  case 15: // WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT
+  case 202: // WIFI_REASON_AUTH_FAIL
+  case 23: // WIFI_REASON_802_1X_AUTH_FAILED
+  case 204: // WIFI_REASON_HANDSHAKE_TIMEOUT
+    _failureReason = "auth_failed";
+    _failureMessage = "The password appears to be incorrect.";
+    break;
+  case 201: // WIFI_REASON_NO_AP_FOUND
+    _failureReason = "ssid_not_found";
+    _failureMessage = "The network could not be found. Try rescanning.";
+    break;
+  case 200: // WIFI_REASON_BEACON_TIMEOUT
+    _failureReason = "weak_signal_or_timeout";
+    _failureMessage =
+        "The signal may be too weak. Move the device closer to the router.";
+    break;
+  case 205: // WIFI_REASON_CONNECTION_FAIL
+    _failureReason = "unknown";
+    _failureMessage = "Could not connect. Please try again.";
+    break;
+  default:
+    _failureReason = "unknown";
+    _failureMessage = "Could not connect. Please try again.";
+    break;
+  }
+}
+
+/**
+ * @brief Handles GET /status requests.
+ *
+ * Returns a JSON object describing the current connection state. Intended to
+ * be polled by the frontend during AP+STA provisioning. The response is also
+ * valid in legacy mode (returns "idle").
+ *
+ * Example responses:
+ *   {"state":"connecting","ssid":"MyNet","message":"Connecting..."}
+ *   {"state":"connected","ssid":"MyNet","ip":"192.168.1.42"}
+ *   {"state":"failed","reason":"auth_failed","message":"The password appears to
+ * be incorrect."} {"state":"timeout","message":"Connection timed out. Try
+ * again."}
+ */
+void WiFiProvisioner::handleStatusRequest() {
+  JsonDocument doc;
+
+  switch (_provisionState) {
+  case ProvisionState::IDLE:
+    doc["state"] = "idle";
+    break;
+  case ProvisionState::CONNECTING:
+    doc["state"] = "connecting";
+    doc["ssid"] = _connectingSsid;
+    if (_detailedStatus) {
+      doc["message"] = "Connecting...";
+    }
+    break;
+  case ProvisionState::CONNECTED:
+    doc["state"] = "connected";
+    doc["ssid"] = _connectingSsid;
+    doc["ip"] = WiFi.localIP().toString();
+    break;
+  case ProvisionState::FAILED:
+    doc["state"] = "failed";
+    doc["reason"] = _failureReason;
+    if (_detailedStatus) {
+      doc["message"] = _failureMessage;
+    }
+    break;
+  case ProvisionState::TIMEOUT:
+    doc["state"] = "timeout";
+    doc["reason"] = "connection_timeout";
+    if (_detailedStatus) {
+      doc["message"] = "Connection timed out. Try again.";
+    }
+    break;
+  }
+
+  WiFiClient client = _server->client();
+  sendHeader(client, 200, "application/json", measureJson(doc));
+  serializeJson(doc, client);
+  client.flush();
+  client.stop();
 }
 
 /**

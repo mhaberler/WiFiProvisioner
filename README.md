@@ -513,3 +513,101 @@ This library is licensed under the [MIT License](https://opensource.org/licenses
 ### Contributing
 
 We welcome contributions to this library! If you have found a bug, have a feature request, or want to contribute code, please open an issue or submit a pull request on the [GitHub repository](https://github.com/SanteriLindfors/WiFiProvisioner).
+
+---
+
+## AP+STA Provisioning Mode
+
+By default the library uses a simple blocking flow: when the user submits
+credentials the device connects to Wi-Fi, the captive portal disappears, and
+the device either reboots or enters station mode. This works well for most
+situations.
+
+For cases where a smoother user experience is needed, an optional **AP+STA
+provisioning mode** is available. When enabled:
+
+- The setup access point stays active while connection attempts run in the
+  background.
+- The user stays on the setup page and sees live connection progress.
+- Wrong passwords and common failures produce clear, actionable messages.
+- Failed attempts do not save credentials, and the user can retry without
+  rebooting.
+- Credentials are only saved after the device has connected **and** received a
+  valid IP address.
+- After a successful connection the setup AP remains available for a
+  configurable period so the user can see the success page, then shuts down
+  gracefully while the station connection stays active.
+
+### How to enable
+
+```cpp
+WiFiProvisioner provisioner;
+
+provisioner
+    .enableApStaProvisioningMode(true)
+    .setKeepApDuringConnect(true)          // keep AP active after success
+    .setApShutdownDelayAfterSuccess(15000) // ms to keep AP after success
+    .setConnectionAttemptTimeout(20000)    // ms before timeout failure
+    .setDetailedConnectionStatus(true)     // include messages in /status
+    .setScanNetworksOnPortalStart(true);   // auto-scan when portal opens
+
+provisioner.onSuccess([](const char *ssid, const char *password,
+                         const char *input) {
+  // Only called after connected + IP obtained. Safe to save here.
+});
+
+provisioner.startProvisioning();
+```
+
+See `examples/ap_sta_provisioning/ap_sta_provisioning.ino` for a full working
+sketch.
+
+### Configuration options
+
+| Method | Default | Description |
+|---|---|---|
+| `enableApStaProvisioningMode(bool)` | `false` | Enable non-blocking AP+STA mode |
+| `setKeepApDuringConnect(bool)` | `true` | Keep AP active after a successful connection until the shutdown delay expires |
+| `setApShutdownDelayAfterSuccess(uint32_t ms)` | `15000` | How long to keep the AP after success |
+| `setConnectionAttemptTimeout(uint32_t ms)` | `10000` | Per-attempt connection timeout |
+| `setDetailedConnectionStatus(bool)` | `true` | Include human-readable messages in `/status` responses |
+| `setScanNetworksOnPortalStart(bool)` | `true` | Auto-scan when the portal page opens |
+
+### `/status` endpoint
+
+While a connection attempt is running the frontend polls `GET /status`. The
+response is a small JSON object:
+
+```json
+{ "state": "connecting", "ssid": "MyNetwork", "message": "Connecting..." }
+```
+
+Possible states: `idle`, `connecting`, `connected`, `failed`, `timeout`.
+
+On failure the `reason` field contains one of:
+
+| Reason | Description |
+|---|---|
+| `auth_failed` | Wrong password |
+| `ssid_not_found` | Network not visible |
+| `weak_signal_or_timeout` | Beacon timeout / weak signal |
+| `connection_timeout` | No response within the configured timeout |
+| `unknown` | Other failure |
+
+### Tradeoffs
+
+- Uses a small amount of additional RAM during provisioning for the state
+  machine and a WiFi event handler. Freed after provisioning completes.
+- The setup AP remains active temporarily after a successful connection. This
+  is intentional so the user can read the success page.
+- Not required for all devices. If you do not need retry-without-reboot or
+  visible progress feedback, the default blocking mode is simpler and uses
+  less memory.
+
+### Recommended defaults
+
+| Setting | Recommended value |
+|---|---|
+| Connection timeout | 15–20 seconds |
+| AP shutdown delay after success | 10–30 seconds |
+| Scan on portal start | `true` (scan only while provisioning is active) |
